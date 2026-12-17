@@ -1,248 +1,228 @@
-Para esto abrimos la consola de ubuntu e ingresamos en modo root
+# Monitoreo de BIND9 con Prometheus + bind_exporter + Grafana
+
+Probado en **Ubuntu 26.10** con **BIND 9.20**, **Prometheus 3.5**, **bind_exporter 0.8.0** y **Grafana 13.4**.
+
+Diferencias con la versión anterior de este tutorial:
+
+- Prometheus y bind_exporter se instalan desde los **paquetes de Ubuntu** (`apt`), no descargando binarios a mano: ya traen su servicio systemd y se actualizan con el sistema.
+- Grafana se instala desde el **repositorio APT oficial de Grafana**, así se actualiza con `apt upgrade`.
+- Se usa el dashboard **20723 "Bind9 Exporter DNS (2024)"**, que reemplaza al 12309 y ya no usa paneles Angular (Grafana los está retirando).
+- En BIND 9.20 se quita el grupo de estadísticas `tasks`, que ya no existe y hace fallar al exporter.
+- Prometheus y los exporters escuchan **solo en localhost**. Solo Grafana queda accesible desde fuera.
+
+## Arquitectura
+
+```
+BIND (127.0.0.1:8053) → bind_exporter (127.0.0.1:9119) → Prometheus (127.0.0.1:9090) → Grafana (0.0.0.0:3000)
+                         node_exporter (127.0.0.1:9100) ↗
+```
+
+| Servicio | Puerto | Escucha en |
+|---|---|---|
+| Grafana | 3000 | todas las interfaces |
+| Prometheus | 9090 | solo 127.0.0.1 |
+| node_exporter | 9100 | solo 127.0.0.1 |
+| bind_exporter | 9119 | solo 127.0.0.1 |
+| Canal de estadísticas de BIND | 8053 | solo 127.0.0.1 |
+
+## 0. Preparación
+
+Entramos como root y actualizamos los repositorios:
 ```
 sudo su -
-```
-Ingresamos la contraseña y actualizo los repositorios
-```
 apt update
 ```
-Descargamos prometheus
-```
-wget https://github.com/prometheus/prometheus/releases/download/v2.52.0/prometheus-2.52.0.linux-amd64.tar.gz
-```
-Descomprimimos el paquete con tar
-```
-tar xzf prometheus-2.52.0.linux-amd64.tar.gz
-```
-Movemos la carpeta extraida a /etc/prometheus
-```
-mv prometheus-2.52.0.linux-amd64 /etc/prometheus
-```
-Creamos el servicio en systemd para que inicie con el sistema
-```
-nano /etc/systemd/system/prometheus.service
-```
-Y pegamos lo siguiente dentro del archivo
-```
-[Unit]
-Description=Prometheus
-Wants=network-online.target
-After=network-online.target
 
-[Service]
-ExecStart=/etc/prometheus/prometheus --config.file=/etc/prometheus/prometheus.yml
-Restart=always
-[Install]
-WantedBy=multi-user.target
+Verificamos que BIND fue compilado con libxml2 (bind_exporter lee las estadísticas en XML):
 ```
-Recargamos el daemon
+named -V | grep libxml2
 ```
-systemctl daemon-reload
-```
-Cargamos el servicio en el systemd
-```
-systemctl enable prometheus
-```
-Iniciamos el servicio
-```
-systemctl start prometheus
-```
-Ejecutamos el status del servicio
-```
-systemctl status prometheus
-```
-Si todo salió bien debemos tener la siguiente salida al ejecutar el status 
-```
-● prometheus.service - Prometheus
-     Loaded: loaded (/etc/systemd/system/prometheus.service; enabled; vendor preset: enabled)
-     Active: active (running) since Tue 2024-05-28 01:17:47 UTC; 3s ago
-   Main PID: 3240 (prometheus)
-      Tasks: 9 (limit: 4551)
-     Memory: 16.3M
-     CGroup: /system.slice/prometheus.service
-             └─3240 /etc/prometheus/prometheus --config.file=/etc/prometheus/prometheus.yml
+Si no devuelve nada, el exporter no podrá leer las estadísticas.
 
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.396Z caller=head.go:703 level=info component=tsdb msg="On-disk memory mappable chunks replay completed" duration=806ns
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.396Z caller=head.go:711 level=info component=tsdb msg="Replaying WAL, this may take a while"
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.396Z caller=head.go:783 level=info component=tsdb msg="WAL segment loaded" segment=0 maxSegment=0
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.396Z caller=head.go:820 level=info component=tsdb msg="WAL replay completed" checkpoint_replay_duration=15.393µs wal_replay_duration=109.645µs wbl_replay_duration=115ns chunk_snapshot_load_duration=0s mmap_chu>
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=main.go:1150 level=info fs_type=EXT4_SUPER_MAGIC
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=main.go:1153 level=info msg="TSDB started"
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=main.go:1335 level=info msg="Loading configuration file" filename=/etc/prometheus/prometheus.yml
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=main.go:1372 level=info msg="Completed loading of configuration file" filename=/etc/prometheus/prometheus.yml totalDuration=214.406µs db_storage=891ns remote_storage=670ns web_handler=293ns query_e>
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=main.go:1114 level=info msg="Server is ready to receive web requests."
-May 28 01:17:47 dns prometheus[3240]: ts=2024-05-28T01:17:47.397Z caller=manager.go:163 level=info component="rule manager" msg="Starting rule manager..."
-```
-Ingresamos a la IP_del_servidor:9090 por un navegador web y obtendremos la siguiente ventana
+## 1. Activar el canal de estadísticas de BIND
 
-![Dashboard](Image1.png)
-
-
-Vamos a Status->Target y debemos verificar que el Endpoint Metrics este UP, tal como se muestra en la siguiente foto
-
-
-![Targets](Image2.png)
-
-Ahora, procedemos a instalar bind exporter, obtenemos el paquete
-
+Hacemos una copia de seguridad y editamos las opciones:
 ```
-wget https://github.com/prometheus-community/bind_exporter/releases/download/v0.7.0/bind_exporter-0.7.0.linux-amd64.tar.gz
-```
-
-Extraemos el paquete
-```
-tar xzf bind_exporter-0.7.0.linux-amd64.tar.gz
-```
-
-Movemos la carpeta extraida a /etc/bind_exporter
-```
-mv bind_exporter-0.7.0.linux-amd64 /etc/bind_exporter
-```
-Creamos el servicio en systemd para que inicie con el sistema
-```
-nano /etc/systemd/system/bind_exporter.service
-```
-Y pegamos lo siguiente dentro del archivo
-```
-[Unit]
-Description=Bind Exporter
-Wants=network-online.target
-After=network-online.target
-[Service]
-ExecReload=/bin/kill -HUP $MAINPID
-ExecStart=/etc/bind_exporter/bind_exporter --bind.pid-file=/var/run/named/named.pid  --bind.timeout=20s  --web.listen-address=0.0.0.0:9153  --web.telemetry-path=/metrics  --bind.stats-url=http://127.0.0.1:8053/  --bind.stats-groups=server,view,tasks
-Restart=always
-[Install]
-WantedBy=multi-user.target
-```
-
-Recargamos el daemon
-```
-systemctl daemon-reload
-```
-Cargamos el servicio en el systemd
-```
-systemctl enable bind_exporter
-```
-Iniciamos el servicio
-```
-systemctl start bind_exporter
-```
-Ejecutamos el status del servicio
-```
-systemctl status bind_exporter
-```
-Si todo salió bien debemos tener la siguiente salida al ejecutar el status 
-```
-● bind_exporter.service - Bind Exporter
-     Loaded: loaded (/etc/systemd/system/bind_exporter.service; enabled; vendor preset: enabled)
-     Active: active (running) since Tue 2024-05-28 01:41:17 UTC; 4s ago
-   Main PID: 3355 (bind_exporter)
-      Tasks: 5 (limit: 4551)
-     Memory: 1.7M
-     CGroup: /system.slice/bind_exporter.service
-             └─3355 /etc/bind_exporter/bind_exporter --bind.pid-file=/var/run/named/named.pid --bind.timeout=20s --web.listen-address=0.0.0.0:9153 --web.telemetry-path=/metrics --bind.stats-url=http://127.0.0.1:8053/ --bind.stats-groups=server,view,tasks
-
-May 28 01:41:17 dns systemd[1]: Started Bind Exporter.
-May 28 01:41:17 dns bind_exporter[3355]: level=info ts=2024-05-28T01:41:17.912Z caller=bind_exporter.go:558 msg="Starting bind_exporter" version="(version=0.7.0, branch=HEAD, revision=b9e01efa3fa37e78c65b2f09e84e027a954b5d32)"
-May 28 01:41:17 dns bind_exporter[3355]: level=info ts=2024-05-28T01:41:17.912Z caller=bind_exporter.go:559 msg="Build context" build_context="(go=go1.20.7, platform=linux/amd64, user=root@e6068f3fc710, date=20230811-20:19:28, tags=netgo static_build)"
-May 28 01:41:17 dns bind_exporter[3355]: level=info ts=2024-05-28T01:41:17.912Z caller=bind_exporter.go:560 msg="Collectors enabled" collectors=server,view,tasks
-May 28 01:41:17 dns bind_exporter[3355]: level=info ts=2024-05-28T01:41:17.912Z caller=tls_config.go:274 msg="Listening on" address=[::]:9153
-May 28 01:41:17 dns bind_exporter[3355]: level=info ts=2024-05-28T01:41:17.912Z caller=tls_config.go:277 msg="TLS is disabled." http2=false address=[::]:9153
-```
-
-Modificamos el archivo /etc/prometheus/prometheus.yml 
-
-```
-nano /etc/prometheus/prometheus.yml
-```
-Y añadimos el worker al final del archivo
-```
-- job_name: 'bind_exporter'
-    static_configs:
-      - targets: ['127.0.0.1:9153']
-        labels:
-          alias: bind_exporter
-```
-
-Reiniciamos el servicio de prometheus
-
-```
-systemctl restart prometheus
-```
-
-Ahora añadimos un canal statico en bind para sacar la metadata
-
-```
+cp -a /etc/bind/named.conf.options /etc/bind/named.conf.options.bak
 nano /etc/bind/named.conf.options
 ```
 
-Y añadimos lo siguiente al final del archivo
-
+Añadimos al final del archivo, **fuera** del bloque `options { ... };`:
 ```
 statistics-channels {
-  inet 127.0.0.1 port 8053 allow { 127.0.0.1; };
+    inet 127.0.0.1 port 8053 allow { 127.0.0.1; };
 };
 ```
-Probamos que la configuración este bien, no debe arrojar nada a la salida
+
+> No expongas este canal a internet: revela información interna del servidor. Por eso queda limitado a 127.0.0.1.
+
+Comprobamos la configuración (no debe mostrar nada) y recargamos BIND sin reiniciarlo:
 ```
 named-checkconf
+rndc reconfig
 ```
 
-Y reiniciamos el servicio de bind
+Probamos que responde (debe mostrar `200`):
 ```
-systemctl restart bind9
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8053/xml/v3/server
 ```
 
-Ahora en Status->Target tenemos el endpoint metrics arriba y funcionando
+## 2. Instalar Prometheus y bind_exporter
 
-
-![Workerbind](Image3.png)
-
-
-Procedemos a instalar Grafana en nuestro sistema
 ```
-sudo apt-get install -y adduser libfontconfig1 musl
-wget https://dl.grafana.com/enterprise/release/grafana-enterprise_11.0.0_amd64.deb
-sudo dpkg -i grafana-enterprise_11.0.0_amd64.deb
+apt install -y prometheus prometheus-bind-exporter
 ```
-Iniciamos grafana en systemctl y reiniciamos el servicio 
+
+El paquete `prometheus` instala también **node_exporter**, que da las métricas del propio servidor (CPU, RAM, disco, red).
+
+## 3. Configurar bind_exporter
+
 ```
-sudo /bin/systemctl daemon-reload
-sudo /bin/systemctl enable grafana-server
+nano /etc/default/prometheus-bind-exporter
+```
+
+Dejamos la línea `ARGS` así:
+```
+ARGS="--bind.stats-url=http://127.0.0.1:8053 --bind.stats-groups=server,view --web.listen-address=127.0.0.1:9119"
+```
+
+> **Importante en BIND 9.20:** no incluyas `tasks` en `--bind.stats-groups`. BIND 9.20 ya no tiene esa sección, responde `404 No such URL` y el exporter marca `bind_up 0`.
+
+Reiniciamos y verificamos (debe salir `bind_up 1`):
+```
+systemctl restart prometheus-bind-exporter
+curl -s 127.0.0.1:9119/metrics | grep -E '^bind_up'
+```
+
+## 4. Configurar Prometheus
+
+Hacemos que Prometheus y node_exporter escuchen solo en localhost:
+```
+sed -i 's|^ARGS=""|ARGS="--web.listen-address=127.0.0.1:9090"|' /etc/default/prometheus
+sed -i 's|^ARGS=""|ARGS="--web.listen-address=127.0.0.1:9100"|' /etc/default/prometheus-node-exporter
+```
+
+Editamos la configuración de Prometheus:
+```
+nano /etc/prometheus/prometheus.yml
+```
+
+En los jobs `prometheus` y `node` que trae el paquete, cambiamos `localhost:9090` por `127.0.0.1:9090` y `localhost:9100` por `127.0.0.1:9100`. Después añadimos el job de BIND al final de `scrape_configs`, **respetando la indentación** (2 espacios antes del guion):
+```
+  - job_name: bind
+    static_configs:
+      - targets: ['127.0.0.1:9119']
+```
+
+Validamos y reiniciamos:
+```
+promtool check config /etc/prometheus/prometheus.yml
+systemctl restart prometheus-node-exporter prometheus
+```
+
+Verificamos que los 3 targets están arriba (valor `"1"` en cada uno):
+```
+curl -s 'http://127.0.0.1:9090/api/v1/query?query=up' | grep -o '"job":"[a-z]*"},"value":\[[0-9.]*,"[01]"'
+```
+
+Como Prometheus ya no escucha hacia fuera, su interfaz web solo se ve desde el propio servidor. Si la necesitas desde tu PC, usa un túnel SSH: `ssh -L 9090:127.0.0.1:9090 usuario@IP_del_servidor` y abre `http://localhost:9090`.
+
+## 5. Instalar Grafana
+
+Añadimos el repositorio oficial de Grafana e instalamos:
+```
+apt install -y apt-transport-https wget gnupg
+mkdir -p /etc/apt/keyrings
+wget -q -O - https://apt.grafana.com/gpg.key | gpg --dearmor --yes -o /etc/apt/keyrings/grafana.gpg
+echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list
+apt update
+apt install -y grafana
+systemctl enable --now grafana-server
+```
+
+## 6. Datasource y dashboard automáticos (provisioning)
+
+En vez de crear el datasource e importar el dashboard a mano, los dejamos en archivos y Grafana los carga solo cada vez que arranca.
+
+Datasource de Prometheus:
+```
+cat > /etc/grafana/provisioning/datasources/prometheus.yaml <<'EOF'
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+EOF
+```
+
+Proveedor de dashboards (aparecerán en la carpeta **DNS**):
+```
+cat > /etc/grafana/provisioning/dashboards/bind.yaml <<'EOF'
+apiVersion: 1
+providers:
+  - name: bind
+    folder: DNS
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards/bind
+EOF
+```
+
+Descargamos el dashboard 20723 y lo adaptamos para que use el datasource anterior:
+```
+mkdir -p /var/lib/grafana/dashboards/bind
+wget -q -O /tmp/20723.json https://grafana.com/api/dashboards/20723/revisions/latest/download
+python3 - <<'EOF'
+import json
+s = open('/tmp/20723.json').read().replace('${DS_PROMETHEUS}', 'prometheus')
+d = json.loads(s)
+d.pop('__inputs', None); d.pop('__requires', None); d['id'] = None
+for t in d['templating']['list']:
+    if t['name'] == 'DS_PROMETHEUS':
+        t['current'] = {'text': 'Prometheus', 'value': 'prometheus'}
+json.dump(d, open('/var/lib/grafana/dashboards/bind/bind9-20723.json', 'w'), indent=1)
+EOF
+chown -R grafana:grafana /var/lib/grafana/dashboards
 systemctl restart grafana-server
 ```
 
-Ingresamos a la IP_del_servidor:3000 por un navegador web y obtendremos la siguiente ventana, las credenciales de acceso son admin/admin
+> **Alternativa manual:** en Grafana ve a *Connections → Add new connection → Prometheus*, pon la URL `http://127.0.0.1:9090` y dale *Save & test*. Luego ve a *Dashboards → New → Import*, escribe el ID **20723**, dale *Load*, selecciona el datasource Prometheus y dale *Import*.
 
-![Grafana](Image4.png)
+## 7. Cambiar la contraseña de admin
 
-Es recomendable cambiar la contraseña por defecto.
+Grafana viene con `admin/admin`. Si va a quedar accesible desde internet, **cámbiala antes de abrir el puerto**:
+```
+grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password 'TU_CONTRASEÑA_SEGURA'
+```
 
-Nos vamos Home->Connections->Add new connection y buscamos prometheus y le damos click en Add new data source
+Para generar una aleatoria: `openssl rand -base64 18`.
 
-![DatasourceGrafana](Image5.png)
+## 8. Entrar al dashboard
 
-en URL ponemos http://127.0.0.1:9090
+Abrimos `http://IP_del_servidor:3000` en el navegador, entramos con `admin` y la contraseña nueva, y vamos a **Dashboards → DNS → Bind9 Exporter DNS (2024)**.
 
-Bajamos y le damos Save & test y obtendremos el siguiente mensaje si todo salió bien
+En las variables de arriba del dashboard deben aparecer `job = bind`, `node = 127.0.0.1` y `port = 9119`.
 
-![GrafanaApiPrometheus](Image6.png)
+Y listo, ¡ya tenemos nuestro dashboard funcionando!
 
-Luego importamos el dashboard en Dashboard->New->Import 
+## 9. Recomendaciones de seguridad
 
+- Comprueba qué puertos quedan abiertos hacia fuera. Solo debe aparecer `*:3000`, además de los puertos de DNS y SSH:
+  ```
+  ss -ltn | grep -E ':(3000|9090|9100|9119|8053)\b'
+  ```
+- Grafana va por **HTTP sin cifrar**: la contraseña viaja en texto plano. Si lo vas a usar desde internet, ponle delante un proxy inverso (nginx o Caddy) con certificado de Let's Encrypt y deja Grafana escuchando solo en localhost.
+- Si activas un firewall (`ufw`), permite **antes** SSH (22) y DNS (53 TCP/UDP) para no cortarte el acceso ni el servicio.
 
-![Import](Image7.png)
+## 10. Solución de problemas
 
-Luego buscamos el dashboard con ID 12309 y le damos en Load
+| Síntoma | Causa | Solución |
+|---|---|---|
+| `bind_up 0` y en `journalctl -u prometheus-bind-exporter` aparece `/json/v1/tasks: 404 No such URL` | BIND 9.20 ya no tiene el grupo `tasks` | Quita `tasks` de `--bind.stats-groups` (paso 3) |
+| `bind_up 0` con *connection refused* | El canal de estadísticas no está activo | Revisa el paso 1 y ejecuta `rndc reconfig` |
+| El dashboard sale vacío | El datasource no tiene el uid `prometheus` o Prometheus no responde | En Grafana, *Connections → Data sources → Prometheus → Save & test* |
+| La variable *node* muestra `localhost` y `127.0.0.1` | Cambiaste la dirección de los targets y quedan datos viejos | Elige `127.0.0.1`; el valor viejo desaparece cuando el rango de tiempo deja de incluir esos datos |
 
-![Load](Image8.png)
-
-Despues de eso, procedemos en la parte de abajo y seleccionamos el datasource prometheus y le damos import
-
-
-![Load](Image9.png)
-
-Y guala!!!! Ya tenemos nuestro dashboard listo para usar!!!!
-
-![Load](Image10.png)
